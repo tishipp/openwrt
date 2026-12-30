@@ -1,0 +1,537 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ISHIKAWA TAKASHI <tishi-github@tthy.org>
+Date: Wed, 30 Dec 2026 18:30:00 +0900
+Subject: [PATCH] net: mediatek: add MT7622 DS-Lite hardware offload support
+
+Add hardware offload support for DS-Lite (IPv4 over IPv6) on MT7622.
+
+The MT7622 NETSYS v1 PPE can bind a DS-Lite flow to a hardware FOE
+entry, but the existing code did not handle the tunnel metadata
+carried by a DS-Lite flow. As a result, the forward direction lost
+the Hop Limit and the reply direction did not set the decap binding,
+so TLS connections over DS-Lite failed intermittently.
+
+Resolve the outer IPv6 destination via the tunnel device, synthesize
+the TUNNEL_ENCAP / TUNNEL_DECAP flow actions when the tunnel device
+has no lwtstate, and use the resulting tunnel information to
+initialize the FOE entry. Set the forward Hop Limit from the tunnel
+key, mark the reply entry with BIT23 and PORT_AG 0x3f, and commit
+the entry with Direct BIND so it is visible to the PPE immediately.
+
+Signed-off-by: ISHIKAWA TAKASHI <tishi-github@tthy.org>
+---
+ drivers/net/ethernet/mediatek/mtk_eth_soc.h     |   8 ++
+ drivers/net/ethernet/mediatek/mtk_ppe.c         |  26 +++-
+ drivers/net/ethernet/mediatek/mtk_ppe_offload.c | 157 +++++++++++++++++++++++-
+ include/net/netfilter/nf_flow_table.h           |   3 +
+ net/netfilter/nf_flow_table_offload.c           | 141 ++++++++++++++++++++-
+ 5 files changed, 331 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.h b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+index 76d60b6a2..692abeb1d 100644
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -11,6 +11,7 @@
+ 
+ #include <linux/dma-mapping.h>
+ #include <linux/netdevice.h>
++#include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/u64_stats_sync.h>
+ #include <linux/refcount.h>
+@@ -1309,6 +1310,13 @@ struct mtk_eth {
+ 	} reset;
+ };
+ 
++static inline bool mtk_dslite_is_mt7622(struct mtk_eth *eth)
++{
++	return eth->dev->of_node &&
++	       of_device_is_compatible(eth->dev->of_node,
++				       "mediatek,mt7622-eth");
++}
++
+ /* struct mtk_mac -	the structure that holds the info about the MACs of the
+  *			SoC
+  * @id:			The number of the MAC
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe.c b/drivers/net/ethernet/mediatek/mtk_ppe.c
+index fc1362cd8..cf2689c04 100644
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -165,6 +165,10 @@ static u32 mtk_ppe_hash_entry(struct mtk_eth *eth, struct mtk_foe_entry *e)
+ 			hv3 ^= e->ipv6.src_ip[0];
+ 			break;
+ 		case MTK_PPE_PKT_TYPE_IPV4_DSLITE:
++			hv1 = e->ipv4.orig.src_port << 16 | e->ipv4.orig.dest_port;
++			hv2 = e->ipv4.orig.dest_ip;
++			hv3 = e->ipv4.orig.src_ip;
++			break;
+ 		case MTK_PPE_PKT_TYPE_IPV6_6RD:
+ 		default:
+ 			WARN_ON_ONCE(1);
+@@ -686,8 +690,28 @@ int mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
+ 		return mtk_foe_entry_commit_l2(ppe, entry);
+ 
+ 	hash = mtk_ppe_hash_entry(ppe->eth, &entry->data);
+-	entry->hash = 0xffff;
++
+ 	spin_lock_bh(&ppe_lock);
++	if (type == MTK_PPE_PKT_TYPE_IPV4_DSLITE &&
++	    mtk_dslite_is_mt7622(ppe->eth)) {
++		struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, hash);
++
++		if (FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1) == MTK_FOE_STATE_BIND) {
++			spin_unlock_bh(&ppe_lock);
++			return -EBUSY;
++		}
++
++		if (FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1) == MTK_FOE_STATE_FIN) {
++			spin_unlock_bh(&ppe_lock);
++			return -EBUSY;
++		}
++
++		__mtk_foe_entry_commit(ppe, &entry->data, hash);
++		entry->hash = hash;
++	} else {
++		entry->hash = 0xffff;
++	}
++
+ 	hlist_add_head(&entry->list, &ppe->foe_flow[hash / soc->hash_offset]);
+ 	spin_unlock_bh(&ppe_lock);
+ 
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+index 4894d4f18..03798a54f 100644
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -4,9 +4,13 @@
+  */
+ 
+ #include <linux/if_ether.h>
++#include <linux/netdevice.h>
++#include <linux/of.h>
+ #include <linux/rhashtable.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
++#include <net/ip_tunnels.h>
++#include <net/ipv6.h>
+ #include <net/flow_offload.h>
+ #include <net/pkt_cls.h>
+ #include <net/dsa.h>
+@@ -187,6 +191,50 @@ mtk_flow_get_dsa_port(struct net_device **dev)
+ #endif
+ }
+ 
++/* Resolve the physical device behind a tunnel output device.
++ *
++ * A DS-Lite flow lands on the tunnel device, which carries no Ethernet
++ * L2 identity. For a tunnel with a iflink (e.g. ds-wan -> wan), walk the
++ * iflink to the physical device. Return the input device itself for
++ * non-tunnel direct physical output; return NULL when no physical link
++ * can be found. For ARPHRD_TUNNEL6 devices, iflink == 0, iflink == dev->ifindex,
++ * or a resolved device that is not ARPHRD_ETHER / has no Ethernet MAC
++ * (addr_len != ETH_ALEN or invalid MAC) is treated as
++ * a physical resolution failure.
++ */
++static struct net_device *
++mtk_flow_tunnel_output_device(struct net_device *dev)
++{
++	int iflink;
++	struct net_device *physical;
++
++	if (dev->type == ARPHRD_TUNNEL6) {
++		iflink = dev_get_iflink(dev);
++		if (!iflink)
++			return NULL;
++
++		if (iflink == dev->ifindex)
++			return NULL;
++
++		physical = __dev_get_by_index(dev_net(dev), iflink);
++		if (!physical)
++			return NULL;
++
++		if (physical->type != ARPHRD_ETHER)
++			return NULL;
++
++		if (physical->addr_len != ETH_ALEN)
++			return NULL;
++
++		if (!is_valid_ether_addr(physical->dev_addr))
++			return NULL;
++
++		return physical;
++	}
++
++	return dev;
++}
++
+ static int
+ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+ 			   struct net_device *dev, const u8 *dest_mac,
+@@ -270,6 +318,10 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+ 	struct net_device *idev = NULL, *odev = NULL;
+ 	struct flow_action_entry *act;
++	struct ip_tunnel_info *tun_info = NULL;
++	struct in6_addr tunnel_src = {};
++	struct in6_addr tunnel_dst = {};
++	bool is_reply = false;
+ 	struct mtk_flow_data data = {};
+ 	struct mtk_foe_entry foe;
+ 	struct mtk_flow_entry *entry;
+@@ -390,11 +442,65 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
+ 			data.pppoe.sid = act->pppoe.sid;
+ 			data.pppoe.num++;
+ 			break;
++		case FLOW_ACTION_TUNNEL_ENCAP:
++			if (!mtk_dslite_is_mt7622(eth))
++				return -EOPNOTSUPP;
++
++			if (tun_info)
++				return -EOPNOTSUPP;
++
++			if (!act->tunnel)
++				return -EOPNOTSUPP;
++
++			tun_info = act->tunnel;
++			break;
++		case FLOW_ACTION_TUNNEL_DECAP:
++			/* Reply rule: carry the synthesized decap tunnel action (netfilter
++			 * side). Mirror the forward TUNNEL_ENCAP handling.
++			 */
++			if (!mtk_dslite_is_mt7622(eth))
++				return -EOPNOTSUPP;
++
++			if (tun_info)
++				return -EOPNOTSUPP;
++
++			if (!act->tunnel)
++				return -EOPNOTSUPP;
++
++			tun_info = act->tunnel;
++			is_reply = true;
++			break;
+ 		default:
+ 			return -EOPNOTSUPP;
+ 		}
+ 	}
+ 
++	if (tun_info && !(tun_info->mode & IP_TUNNEL_INFO_TX))
++		return -EOPNOTSUPP;
++
++	if (tun_info && ip_tunnel_info_af(tun_info) != AF_INET6)
++		return -EOPNOTSUPP;
++
++	if (tun_info && offload_type != MTK_PPE_PKT_TYPE_IPV4_HNAPT)
++		return -EOPNOTSUPP;
++
++	if (is_reply && tun_info && (ipv6_addr_any(&tun_info->key.u.ipv6.src) ||
++			    ipv6_addr_any(&tun_info->key.u.ipv6.dst)))
++		return -EOPNOTSUPP;
++
++	if (tun_info)
++		offload_type = MTK_PPE_PKT_TYPE_IPV4_DSLITE;
++
++	if (tun_info && odev) {
++		struct net_device *physical = mtk_flow_tunnel_output_device(odev);
++
++		if (!physical)
++			return -EOPNOTSUPP;
++
++		ether_addr_copy(data.eth.h_source, physical->dev_addr);
++		odev = physical;
++	}
++
+ 	if (!is_valid_ether_addr(data.eth.h_source) ||
+ 	    !is_valid_ether_addr(data.eth.h_dest))
+ 		return -EINVAL;
+@@ -404,6 +510,52 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
+ 	if (err)
+ 		return err;
+ 
++	/* DS-Lite Reply on MT7622 / NETSYS v1: the SDK uses PORT_AG 0x3f for
++	 * the same direction; fix only this case. Replace PORT_AG bits only,
++	 * keep all other IB2 bits. Forward, other types and netsys v2+ are untouched. */
++	if (is_reply && offload_type == MTK_PPE_PKT_TYPE_IPV4_DSLITE &&
++	    mtk_dslite_is_mt7622(eth)) {
++		u32 val = foe.dslite.ib2;
++
++		val &= ~MTK_FOE_IB2_PORT_AG;
++		val |= FIELD_PREP(MTK_FOE_IB2_PORT_AG, 0x3f);
++		foe.dslite.ib2 = val;
++	}
++
++	/* DS-Lite Reply on MT7622 / NETSYS v1: the SDK uses BIT23
++	 * (MTK_FOE_IB1_BIND_TUNNEL_DECAP) for the same direction; fix only this case.
++	 * Set only BIT23, keep all other IB1 bits. Forward, other types and netsys v2+ are untouched. */
++	if (is_reply && offload_type == MTK_PPE_PKT_TYPE_IPV4_DSLITE &&
++	    mtk_dslite_is_mt7622(eth))
++		foe.ib1 |= MTK_FOE_IB1_BIND_TUNNEL_DECAP;
++
++	/* The reply wire outer IPv6 packet is AFTR (tunnel peer) -> B4
++	 * (router laddr). Keep the reply FOE tunnel src/dst in that order.
++	 * Forward keeps laddr -> raddr. Hash, packet type, L2, BIT23 unchanged. */
++	if (tun_info) {
++		tunnel_src = tun_info->key.u.ipv6.src;
++		tunnel_dst = tun_info->key.u.ipv6.dst;
++	}
++
++	if (tun_info) {
++		if (is_reply) {
++			struct in6_addr tmp = tunnel_src;
++			tunnel_src = tunnel_dst;
++			tunnel_dst = tmp;
++		}
++
++		err = mtk_foe_entry_set_ipv6_tuple(eth, &foe,
++					 tunnel_src.s6_addr32, 0,
++					 tunnel_dst.s6_addr32, 0);
++		if (err)
++			return err;
++	}
++
++	if (tun_info && !is_reply &&
++	    offload_type == MTK_PPE_PKT_TYPE_IPV4_DSLITE &&
++	    mtk_dslite_is_mt7622(eth))
++		foe.dslite.udf_tsid = tun_info->key.ttl;
++
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
+ 		struct flow_match_ports ports;
+ 
+@@ -489,8 +641,11 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
+ 		return err;
+ 
+ 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+-	if (!entry)
++	if (!entry) {
++		if (wed_index >= 0)
++			mtk_wed_flow_remove(wed_index);
+ 		return -ENOMEM;
++	}
+ 
+ 	entry->cookie = f->cookie;
+ 	memcpy(&entry->data, &foe, sizeof(entry->data));
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+index 714330cf9..469a7567b 100644
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -16,6 +16,7 @@
+ struct nf_flowtable;
+ struct nf_flow_rule;
+ struct flow_offload;
++struct ip_tunnel_info;
+ enum flow_offload_tuple_dir;
+ 
+ struct nf_flow_key {
+@@ -47,6 +48,8 @@ struct nf_flow_match {
+ struct nf_flow_rule {
+ 	struct nf_flow_match	match;
+ 	struct flow_rule	*rule;
++	struct ip_tunnel_info	*synth_tunnel_encap;
++	struct ip_tunnel_info	*synth_tunnel_decap;
+ };
+ 
+ struct nf_flowtable_type {
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index 2af7d6469..72bc88645 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -4,12 +4,17 @@
+ #include <linux/netfilter.h>
+ #include <linux/rhashtable.h>
+ #include <linux/netdevice.h>
++#include <linux/of.h>
+ #include <linux/tc_act/tc_csum.h>
+ #include <net/flow_offload.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/netfilter/nf_tables.h>
+ #include <net/netfilter/nf_conntrack.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
++#include <net/ip6_route.h>
++#include <net/ip6_tunnel.h>
++#include <net/ip_tunnels.h>
++#include <linux/if_arp.h>
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_tuple.h>
+ 
+@@ -277,6 +282,11 @@ static int flow_offload_eth_src(struct net *net,
+ 	return 0;
+ }
+ 
++static bool nf_flow_is_mt7622(void)
++{
++	return of_machine_is_compatible("mediatek,mt7622");
++}
++
+ static int flow_offload_eth_dst(struct net *net,
+ 				const struct flow_offload *flow,
+ 				enum flow_offload_tuple_dir dir,
+@@ -304,8 +314,52 @@ static int flow_offload_eth_dst(struct net *net,
+ 		break;
+ 	case FLOW_OFFLOAD_XMIT_NEIGH:
+ 		other_tuple = &flow->tuplehash[!dir].tuple;
+-		daddr = &other_tuple->src_v4;
+ 		dst_cache = this_tuple->dst_cache;
++
++		/* tunnel6 destinations carry no L2 neighbour; resolve the outer
++		 * destination MAC from the physical device behind the tunnel.
++		 * This is how an IPv4-in-IPv6 (DS-Lite) rule is built: the
++		 * dst cache is the ip6_tnl device, so dst_neigh_lookup() can
++		 * never succeed here.
++		 */
++		if (nf_flow_is_mt7622() &&
++		    dst_cache && dst_cache->dev &&
++		    dst_cache->dev->type == ARPHRD_TUNNEL6) {
++			struct ip6_tnl *t = netdev_priv(dst_cache->dev);
++			struct net_device *physical;
++			struct rt6_info *rt;
++			int iflink;
++
++			iflink = dev_get_iflink(dst_cache->dev);
++			if (!iflink)
++				return -ENOENT;
++
++			physical = __dev_get_by_index(net, iflink);
++			if (!physical)
++				return -ENOENT;
++
++			rt = rt6_lookup(net, &t->parms.raddr, &t->parms.laddr,
++					physical->ifindex, NULL, 0);
++			if (!rt)
++				return -ENOENT;
++
++			n = dst_neigh_lookup(&rt->dst, &t->parms.raddr);
++			dst_release(&rt->dst);
++			if (!n)
++				return -ENOENT;
++
++			read_lock_bh(&n->lock);
++			nud_state = n->nud_state;
++			ether_addr_copy(ha, n->ha);
++			read_unlock_bh(&n->lock);
++			neigh_release(n);
++
++			if (!(nud_state & NUD_VALID))
++				return -ENOENT;
++			break;
++		}
++
++		daddr = &other_tuple->src_v4;
+ 		n = dst_neigh_lookup(dst_cache, daddr);
+ 		if (!n)
+ 			return -ENOENT;
+@@ -646,9 +700,46 @@ static int flow_offload_encap_tunnel(const struct flow_offload *flow,
+ 		}
+ 	}
+ 
++	/* A tunnel6 device destination carried no lwtstate; e.g. the
++	 * dev-only static route behind a DS-Lite (ip4ip6) tunnel. Synthesize
++	 * the tunnel action from the tunnel device's parameters so the
++	 * flow rule carries the TUNNEL_ENCAP action the offload driver
++	 * expects. The synthesized tun_info is owned by the flow rule and
++	 * recorded in flow_rule->synth_tunnel_encap; it must never be freed for
++	 * the lwtstate-owned case. Independent from synth_tunnel_decap.
++	 */
++	if (nf_flow_is_mt7622() &&
++	    dst && !dst->lwtstate &&
++	    dst->dev &&
++	    dst->dev->type == ARPHRD_TUNNEL6) {
++		struct ip6_tnl *t = netdev_priv(dst->dev);
++		struct ip_tunnel_info *tun_info;
++
++		tun_info = kzalloc(sizeof(*tun_info), GFP_KERNEL);
++		if (!tun_info)
++			return -ENOMEM;
++
++		tun_info->key.tun_id = ~0ULL;
++		tun_info->key.u.ipv6.src = t->parms.laddr;
++		tun_info->key.u.ipv6.dst = t->parms.raddr;
++		tun_info->key.ttl = t->parms.hop_limit;
++		tun_info->mode = IP_TUNNEL_INFO_TX | IP_TUNNEL_INFO_IPV6;
++
++		entry = flow_action_entry_next(flow_rule);
++		if (!entry) {
++			kfree(tun_info);
++			return -E2BIG;
++		}
++		entry->id = FLOW_ACTION_TUNNEL_ENCAP;
++		entry->tunnel = tun_info;
++		flow_rule->synth_tunnel_encap = tun_info;
++	}
++
+ 	return 0;
+ }
+ 
++static void __nf_flow_offload_destroy(struct nf_flow_rule *flow_rule);
++
+ static int flow_offload_decap_tunnel(const struct flow_offload *flow,
+ 				     enum flow_offload_tuple_dir dir,
+ 				     struct nf_flow_rule *flow_rule)
+@@ -674,6 +765,41 @@ static int flow_offload_decap_tunnel(const struct flow_offload *flow,
+ 		}
+ 	}
+ 
++	/* A tunnel6 device destination carried no lwtstate; e.g. the
++	 * dev-only static route behind a DS-Lite (ip4ip6) tunnel. For the
++	 * REPLY direction only, synthesize the DECAP action from the
++	 * tunnel device's parameters, mirroring flow_offload_encap_tunnel().
++	 * The synthesized tun_info is owned by the flow rule (recorded in
++	 * flow_rule->synth_tunnel_decap); it is never freed for the lwtstate-owned
++	 * case. Independent from synth_tunnel_encap.
++	 */
++	if (nf_flow_is_mt7622() &&
++	    dir == FLOW_OFFLOAD_DIR_REPLY &&
++	    dst && !dst->lwtstate &&
++	    dst->dev && dst->dev->type == ARPHRD_TUNNEL6) {
++		struct ip6_tnl *t = netdev_priv(dst->dev);
++		struct ip_tunnel_info *tun_info;
++
++		tun_info = kzalloc(sizeof(*tun_info), GFP_KERNEL);
++		if (!tun_info)
++			return -ENOMEM;
++
++		tun_info->key.tun_id = ~0ULL;
++		tun_info->key.u.ipv6.src = t->parms.laddr;
++		tun_info->key.u.ipv6.dst = t->parms.raddr;
++		tun_info->key.ttl = t->parms.hop_limit;
++		tun_info->mode = IP_TUNNEL_INFO_TX | IP_TUNNEL_INFO_IPV6;
++
++		entry = flow_action_entry_next(flow_rule);
++		if (!entry) {
++			kfree(tun_info);
++			return -E2BIG;
++		}
++		entry->id = FLOW_ACTION_TUNNEL_DECAP;
++		entry->tunnel = tun_info;
++		flow_rule->synth_tunnel_decap = tun_info;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -832,7 +958,11 @@ nf_flow_offload_rule_alloc(struct net *net,
+ 	return flow_rule;
+ 
+ err_flow_match:
+-	kfree(flow_rule->rule);
++	/* Free everything allocated for the rule so no synthesized tunnel
++	 * metadata or REDIRECT device leaks (mirrors __nf_flow_offload_destroy).
++	 */
++	__nf_flow_offload_destroy(flow_rule);
++	return NULL;
+ err_flow_rule:
+ 	kfree(flow_rule);
+ err_flow:
+@@ -851,6 +981,13 @@ static void __nf_flow_offload_destroy(struct nf_flow_rule *flow_rule)
+ 
+ 		dev_put(entry->dev);
+ 	}
++
++	/* The synthesized tunnel info recorded in flow_rule->synth_tunnel_*
++	 * is ours; lwtstate-owned tunnels are never freed. */
++	if (flow_rule->synth_tunnel_encap)
++		kfree(flow_rule->synth_tunnel_encap);
++	if (flow_rule->synth_tunnel_decap)
++		kfree(flow_rule->synth_tunnel_decap);
+ 	kfree(flow_rule->rule);
+ 	kfree(flow_rule);
+ }
